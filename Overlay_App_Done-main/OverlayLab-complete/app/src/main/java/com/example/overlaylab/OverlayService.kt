@@ -168,7 +168,7 @@ class OverlayService : Service() {
         lp.x = prefs.getInt(OverlayPrefs.KEY_X, OverlayPrefs.DEFAULT_X)
         lp.y = prefs.getInt(OverlayPrefs.KEY_Y, OverlayPrefs.DEFAULT_Y)
         lp.flags = windowFlags(touchThrough)
-        lp.alpha = 1f
+        lp.alpha = opacity
 
         try {
             val existing = overlayView
@@ -178,7 +178,7 @@ class OverlayService : Service() {
                     stopSelf()
                     return
                 }
-                view.alpha = opacity
+                view.alpha = 1f
                 view.setOnTouchListener(if (touchThrough) null else touchListener)
                 windowManager.addView(view, lp)
                 overlayView = view
@@ -187,7 +187,7 @@ class OverlayService : Service() {
                     stopSelf()
                     return
                 }
-                existing.alpha = opacity
+                existing.alpha = 1f
                 existing.setOnTouchListener(if (touchThrough) null else touchListener)
                 windowManager.updateViewLayout(existing, lp)
             }
