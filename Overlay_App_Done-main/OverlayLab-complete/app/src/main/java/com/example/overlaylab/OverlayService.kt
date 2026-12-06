@@ -1,3 +1,4 @@
+
 package com.example.overlaylab
 
 import android.annotation.SuppressLint
@@ -58,6 +59,10 @@ class OverlayService : Service() {
     private var overlayView: ImageView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var loadedVersion = -1L
+    private var cachedBitmap: Bitmap? = null
+    private var cachedWidthPx = 0
+    private var cachedHeightPx = 0
+    private var appliedTouchThrough: Boolean? = null
 
     // Drag state
     private var startX = 0
@@ -112,9 +117,18 @@ class OverlayService : Service() {
                 windowManager.removeView(it)
             } catch (_: Exception) {
             }
+            it.setImageDrawable(null)
         }
         overlayView = null
         layoutParams = null
+        cachedBitmap?.let { bitmap ->
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+        cachedBitmap = null
+        loadedVersion = -1L
+        cachedWidthPx = 0
+        cachedHeightPx = 0
+        appliedTouchThrough = null
         super.onDestroy()
     }
 
@@ -122,7 +136,7 @@ class OverlayService : Service() {
 
     private fun windowFlags(touchThrough: Boolean): Int {
         var f = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
         if (touchThrough) f = f or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         return f
     }
@@ -150,9 +164,10 @@ class OverlayService : Service() {
             prefs.getInt(OverlayPrefs.KEY_HEIGHT_DP, OverlayPrefs.DEFAULT_HEIGHT_DP)
                 .coerceIn(OverlayPrefs.MIN_DP, OverlayPrefs.MAX_DP)
         )
-        // 10%..100% -> 0.1f..1.0f
-        val opacity = prefs.getInt(OverlayPrefs.KEY_OPACITY_PERCENT, OverlayPrefs.DEFAULT_OPACITY_PERCENT)
-            .coerceIn(10, 100) / 100f
+        val opacity = prefs.getInt(
+            OverlayPrefs.KEY_OPACITY_PERCENT,
+            OverlayPrefs.DEFAULT_OPACITY_PERCENT
+        ).coerceIn(10, 100) / 100f
         val version = prefs.getLong(OverlayPrefs.KEY_IMAGE_VERSION, 0L)
 
         val lp = layoutParams ?: WindowManager.LayoutParams(
@@ -161,7 +176,11 @@ class OverlayService : Service() {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             windowFlags(touchThrough),
             PixelFormat.TRANSLUCENT
-        ).apply { gravity = Gravity.TOP or Gravity.START }.also { layoutParams = it }
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+        }.also {
+            layoutParams = it
+        }
 
         lp.width = wPx
         lp.height = hPx
@@ -169,39 +188,119 @@ class OverlayService : Service() {
         lp.y = prefs.getInt(OverlayPrefs.KEY_Y, OverlayPrefs.DEFAULT_Y)
         lp.flags = windowFlags(touchThrough)
         lp.alpha = opacity
+        lp.format = PixelFormat.TRANSLUCENT
 
         try {
             val existing = overlayView
             if (existing == null) {
-                val view = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_XY }
-                if (!loadBitmapInto(view, version)) {
+                val view = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.FIT_XY
+                    alpha = 1f
+                }
+                if (!loadBitmapInto(view, version, wPx, hPx)) {
                     stopSelf()
                     return
                 }
-                view.alpha = 1f
                 view.setOnTouchListener(if (touchThrough) null else touchListener)
                 windowManager.addView(view, lp)
                 overlayView = view
+                appliedTouchThrough = touchThrough
+                return
+            }
+
+            if (!loadBitmapInto(existing, version, wPx, hPx)) {
+                stopSelf()
+                return
+            }
+
+            // Window alpha belongs to LayoutParams; keep the child view fully opaque.
+            existing.alpha = 1f
+            existing.setOnTouchListener(if (touchThrough) null else touchListener)
+
+            // Recreate the window when NOT_TOUCHABLE changes. Some OEM window managers
+            // retain stale composition/touch state when only updateViewLayout() is used.
+            val touchModeChanged = appliedTouchThrough != null &&
+                appliedTouchThrough != touchThrough
+            if (touchModeChanged) {
+                windowManager.removeView(existing)
+                windowManager.addView(existing, lp)
             } else {
-                if (version != loadedVersion && !loadBitmapInto(existing, version)) {
-                    stopSelf()
-                    return
-                }
-                existing.alpha = 1f
-                existing.setOnTouchListener(if (touchThrough) null else touchListener)
                 windowManager.updateViewLayout(existing, lp)
             }
-        } catch (e: Exception) {
+            appliedTouchThrough = touchThrough
+        } catch (_: Exception) {
             stopSelf()
         }
     }
 
-    private fun loadBitmapInto(view: ImageView, version: Long): Boolean {
-        val bmp: Bitmap = BitmapFactory.decodeFile(File(filesDir, OverlayPrefs.IMAGE_FILE).path)
-            ?: return false
-        view.setImageBitmap(bmp)
+    /**
+     * Reuses the in-memory bitmap when the source version and target dimensions match.
+     * Otherwise bounds-decodes the file and samples it down near the actual overlay size.
+     */
+    private fun loadBitmapInto(
+        view: ImageView,
+        version: Long,
+        requestedWidthPx: Int,
+        requestedHeightPx: Int
+    ): Boolean {
+        val existing = cachedBitmap
+        if (existing != null && !existing.isRecycled &&
+            loadedVersion == version &&
+            cachedWidthPx == requestedWidthPx &&
+            cachedHeightPx == requestedHeightPx
+        ) {
+            view.setImageBitmap(existing)
+            return true
+        }
+
+        val imageFile = File(filesDir, OverlayPrefs.IMAGE_FILE)
+        val bounds = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeFile(imageFile.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return false
+
+        val sampleSize = calculateInSampleSize(
+            bounds.outWidth,
+            bounds.outHeight,
+            requestedWidthPx.coerceAtLeast(1),
+            requestedHeightPx.coerceAtLeast(1)
+        )
+        val options = BitmapFactory.Options().apply {
+            inJustDecodeBounds = false
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inDither = true
+        }
+        val decoded = BitmapFactory.decodeFile(imageFile.absolutePath, options) ?: return false
+
+        // Swap the drawable first, then release the old cached allocation.
+        view.setImageBitmap(decoded)
+        if (existing != null && existing !== decoded && !existing.isRecycled) {
+            existing.recycle()
+        }
+        cachedBitmap = decoded
         loadedVersion = version
+        cachedWidthPx = requestedWidthPx
+        cachedHeightPx = requestedHeightPx
         return true
+    }
+
+    private fun calculateInSampleSize(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        requestedWidth: Int,
+        requestedHeight: Int
+    ): Int {
+        var sampleSize = 1
+        val halfWidth = sourceWidth / 2
+        val halfHeight = sourceHeight / 2
+        while (halfWidth / sampleSize >= requestedWidth &&
+            halfHeight / sampleSize >= requestedHeight
+        ) {
+            sampleSize *= 2
+        }
+        return sampleSize.coerceAtLeast(1)
     }
 
     // ---------- Drag + pinch (only active when touch-through is OFF) ----------
