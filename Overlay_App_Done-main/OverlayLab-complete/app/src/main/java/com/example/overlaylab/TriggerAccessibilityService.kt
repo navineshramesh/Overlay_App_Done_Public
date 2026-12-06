@@ -312,8 +312,14 @@ class TriggerAccessibilityService : AccessibilityService() {
 
     private fun scanActiveWindowThrottled(pkg: String, needle: String) {
         val now = SystemClock.uptimeMillis()
-        if (now - lastScanAt < SCAN_INTERVAL_MS) return
+        if (now - lastScanAt < SCAN_INTERVAL_MS) {
+            scheduleTrailingScan(pkg, needle)
+            return
+        }
         lastScanAt = now
+        trailingScan?.let(handler::removeCallbacks)
+        trailingScan = null
+
 
         val root = rootInActiveWindow ?: return
         val state = try {
@@ -348,6 +354,17 @@ class TriggerAccessibilityService : AccessibilityService() {
             stopTriggeredOverlay("WEB_HEADING_CHANGED")
         }
     }
+     private fun scheduleTrailingScan(pkg: String, needle: String) {
+     if (trailingScan != null) return
+     val job = Runnable {
+         trailingScan = null
+         if (autoTriggerEnabled() && matchesTargetFilter(pkg)) {
+             scanActiveWindowThrottled(pkg, needle)
+         }
+     }
+     trailingScan = job
+     handler.postDelayed(job, SCAN_INTERVAL_MS + 20L)
+ }
 
     private fun scanWindow(root: AccessibilityNodeInfo, needle: String): WindowState {
         val result = WindowState()
@@ -480,9 +497,11 @@ class TriggerAccessibilityService : AccessibilityService() {
     }
 
     private fun cancelPendingShow() {
+        trailingScan?.let(handler::removeCallbacks)
         pendingShow?.let(handler::removeCallbacks)
         pendingShow = null
         pendingPackage = null
+        trailingScan = null
     }
 
     private fun stopTriggeredOverlay(reason: String) {
