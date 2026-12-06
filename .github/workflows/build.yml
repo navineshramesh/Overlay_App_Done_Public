@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: ./OverlayLab-complete
+        working-directory: ./Overlay_App_Done-main/OverlayLab-complete
 
     steps:
       - uses: actions/checkout@v4
@@ -31,4 +31,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: OverlayLab-debug-apk
-          path: OverlayLab-complete/app/build/outputs/apk/debug/*.apk
+          path: Overlay_App_Done-main/OverlayLab-complete/app/build/outputs/apk/debug/*.apk
