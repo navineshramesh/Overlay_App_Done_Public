@@ -334,7 +334,8 @@ class TriggerAccessibilityService : AccessibilityService() {
         if (owner == null) {
             val recentInteraction = now - lastInteractionAt <= RECENT_INTERACTION_MS
             val showMatch = state.triggerSelected || state.triggerHeading ||
-                (recentInteraction && state.triggerPresent)
+                (state.triggerPresent && !state.otherSelected && !state.otherHeading)
+
             if (showMatch) {
                 log { "CONTENT_MATCH pkg=$pkg selected=${state.triggerSelected} heading=${state.triggerHeading} recent=$recentInteraction" }
                 lastContentMatchAt = now
