@@ -1,3 +1,4 @@
+
 package com.example.overlaylab
 
 import android.accessibilityservice.AccessibilityService
@@ -30,11 +31,13 @@ class TriggerAccessibilityService : AccessibilityService() {
     companion object {
         private const val SYSTEM_UI = "com.android.systemui"
         private const val ANDROID = "android"
-        private const val SCAN_INTERVAL_MS = 50L
+        private const val SCAN_INTERVAL_MS = 120L
+        private const val TRAILING_SCAN_DELAY_MS = 140L
+        private const val MAX_SCAN_WALL_TIME_MS = 25L
         private const val HIDE_GRACE_MS = 1_000L
         private const val RECENT_INTERACTION_MS = 1_500L
-        private const val MAX_SCAN_NODES = 900
-        private const val MAX_SCAN_DEPTH = 45
+        private const val MAX_SCAN_NODES = 220
+        private const val MAX_SCAN_DEPTH = 22
         private const val MAX_LOG_LINES = 400
 
         private val logLines = ArrayList<String>()
@@ -132,6 +135,15 @@ class TriggerAccessibilityService : AccessibilityService() {
 
         // These exclusions must precede all app-exit/show/hide handling.
         if (isIgnoredPackage(pkg)) return
+
+        // Once SHOW is queued, do not let subsequent WebView event storms compete with it.
+        if (pendingPackage != null && (
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED
+            )
+        ) return
+
         if (!autoTriggerEnabled()) {
             cancelPendingShow()
             return
@@ -148,8 +160,8 @@ class TriggerAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> handleClick(event, pkg, needle)
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED -> {
-              lastInteractionAt = SystemClock.uptimeMillis()
-              scanActiveWindowThrottled(pkg, needle)
+                lastInteractionAt = SystemClock.uptimeMillis()
+                scanActiveWindowThrottled(pkg, needle)
             }
             AccessibilityEvent.TYPE_VIEW_SELECTED -> {
                 lastInteractionAt = SystemClock.uptimeMillis()
@@ -325,7 +337,6 @@ class TriggerAccessibilityService : AccessibilityService() {
         trailingScan?.let(handler::removeCallbacks)
         trailingScan = null
 
-
         val root = rootInActiveWindow ?: return
         val state = try {
             if (root.packageName?.toString() == pkg) scanWindow(root, needle)
@@ -339,11 +350,14 @@ class TriggerAccessibilityService : AccessibilityService() {
         if (owner == null) {
             val recentInteraction = now - lastInteractionAt <= RECENT_INTERACTION_MS
             val showMatch = state.triggerSelected || state.triggerHeading ||
-                (recentInteraction && state.triggerPresent && !state.otherSelected && !state.otherHeading)
-
+                (recentInteraction && state.triggerPresent &&
+                    !state.otherSelected && !state.otherHeading)
 
             if (showMatch) {
-                log { "CONTENT_MATCH pkg=$pkg selected=${state.triggerSelected} heading=${state.triggerHeading} recent=$recentInteraction" }
+                log {
+                    "CONTENT_MATCH pkg=$pkg selected=${state.triggerSelected} " +
+                        "heading=${state.triggerHeading} recent=$recentInteraction"
+                }
                 lastContentMatchAt = now
                 scheduleShow(pkg)
             }
@@ -361,23 +375,23 @@ class TriggerAccessibilityService : AccessibilityService() {
             stopTriggeredOverlay("WEB_HEADING_CHANGED")
         }
     }
-     private fun scheduleTrailingScan(pkg: String, needle: String) {
-     if (trailingScan != null) return
-     val job = Runnable {
-         trailingScan = null
-         if (autoTriggerEnabled() && matchesTargetFilter(pkg)) {
-             scanActiveWindowThrottled(pkg, needle)
-         }
-     }
-     trailingScan = job
-     handler.postDelayed(job, SCAN_INTERVAL_MS + 20L)
- }
 
     private fun scanWindow(root: AccessibilityNodeInfo, needle: String): WindowState {
         val result = WindowState()
-        val dm = resources.displayMetrics
-        val screenHeight = dm.heightPixels.coerceAtLeast(1)
-        walkNode(root, needle, 0, intArrayOf(MAX_SCAN_NODES), screenHeight, result)
+        val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
+        val scanStartMs = SystemClock.uptimeMillis()
+        val earlyExit = activeTargetPackage == null
+        walkNode(
+            node = root,
+            needle = needle,
+            depth = 0,
+            budget = intArrayOf(MAX_SCAN_NODES),
+            screenHeight = screenHeight,
+            out = result,
+            insideNav = false,
+            earlyExit = earlyExit,
+            scanStartMs = scanStartMs
+        )
         return result
     }
 
@@ -387,9 +401,14 @@ class TriggerAccessibilityService : AccessibilityService() {
         depth: Int,
         budget: IntArray,
         screenHeight: Int,
-        out: WindowState
+        out: WindowState,
+        insideNav: Boolean,
+        earlyExit: Boolean,
+        scanStartMs: Long
     ) {
         if (depth > MAX_SCAN_DEPTH || budget[0] <= 0) return
+        if (SystemClock.uptimeMillis() - scanStartMs > MAX_SCAN_WALL_TIME_MS) return
+
         budget[0]--
         out.nodeCount++
 
@@ -413,49 +432,72 @@ class TriggerAccessibilityService : AccessibilityService() {
         val topProminent = !bounds.isEmpty && bounds.top >= 0 &&
             bounds.top < screenHeight * 0.30f &&
             bounds.height() < screenHeight * 0.22f
-        val inNavigation = hasNavigationAncestor(node)
         val className = node.className?.toString().orEmpty()
         val textNode = className.contains("TextView", true) ||
             className.contains("text", true) ||
             (Build.VERSION.SDK_INT >= 28 && node.isHeading)
 
-        if (topProminent && textNode && !inNavigation) {
+        if (topProminent && textNode && !insideNav) {
             if (triggerLabel) out.triggerHeading = true
             else if (labels.any { it.length in 2..100 }) out.otherHeading = true
         }
 
+        if (earlyExit && (out.triggerHeading || out.triggerSelected) &&
+            !out.otherSelected && !out.otherHeading
+        ) return
+
+        val childInsideNav = insideNav || isNavigationContainer(node)
         for (i in 0 until minOf(node.childCount, 100)) {
-            if (budget[0] <= 0) break
+            if (budget[0] <= 0 ||
+                SystemClock.uptimeMillis() - scanStartMs > MAX_SCAN_WALL_TIME_MS
+            ) break
+            if (earlyExit && (out.triggerHeading || out.triggerSelected) &&
+                !out.otherSelected && !out.otherHeading
+            ) break
+
             val child = node.getChild(i) ?: continue
             try {
-                walkNode(child, needle, depth + 1, budget, screenHeight, out)
+                walkNode(
+                    node = child,
+                    needle = needle,
+                    depth = depth + 1,
+                    budget = budget,
+                    screenHeight = screenHeight,
+                    out = out,
+                    insideNav = childInsideNav,
+                    earlyExit = earlyExit,
+                    scanStartMs = scanStartMs
+                )
             } finally {
                 child.recycle()
             }
         }
     }
 
-    private fun hasNavigationAncestor(node: AccessibilityNodeInfo): Boolean {
-        var parent = node.parent ?: return false
-        var depth = 0
-        try {
-            while (depth < 4) {
-                val cls = parent.className?.toString()?.lowercase(Locale.ROOT).orEmpty()
-                val id = parent.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
-                if (cls.contains("navigation") || cls.contains("tablayout") ||
-                    cls.contains("tabbar") || cls.contains("bottomnavigation") ||
-                    cls.contains("segmented") || id.contains("navigation") ||
-                    id.contains("tabbar") || id.contains("bottom_nav")
-                ) return true
-                val next = parent.parent
-                parent.recycle()
-                parent = next ?: return false
-                depth++
+    /** Propagate navigation-container state down the tree; no parent-node IPC calls. */
+    private fun isNavigationContainer(node: AccessibilityNodeInfo): Boolean {
+        val cls = node.className?.toString()?.lowercase(Locale.ROOT).orEmpty()
+        val id = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
+        return cls.contains("navigation") ||
+            cls.contains("tablayout") ||
+            cls.contains("tabbar") ||
+            cls.contains("bottomnavigation") ||
+            cls.contains("segmented") ||
+            id.contains("navigation") ||
+            id.contains("tabbar") ||
+            id.contains("bottom_nav")
+    }
+
+    private fun scheduleTrailingScan(pkg: String, needle: String) {
+        if (pendingPackage != null || trailingScan != null) return
+        val job = Runnable {
+            trailingScan = null
+            if (pendingPackage == null && autoTriggerEnabled() && matchesTargetFilter(pkg)) {
+                scanActiveWindowThrottled(pkg, needle)
             }
-        } finally {
-            runCatching { parent.recycle() }
         }
-        return false
+        trailingScan = job
+        handler.postDelayed(job, TRAILING_SCAN_DELAY_MS)
     }
 
     private fun scheduleShow(pkg: String) {
@@ -465,6 +507,16 @@ class TriggerAccessibilityService : AccessibilityService() {
             OverlayPrefs.KEY_APPEAR_DELAY_MS,
             OverlayPrefs.DEFAULT_APPEAR_DELAY_MS
         ).coerceIn(0, OverlayPrefs.MAX_APPEAR_DELAY_MS)
+
+        log { "SHOW scheduled pkg=$pkg delay=${delay}ms" }
+        if (delay <= 20) {
+            // Bypass a potentially backlogged main-looper queue for near-zero delays.
+            pendingShow = null
+            pendingPackage = null
+            startTriggeredOverlay(pkg)
+            return
+        }
+
         pendingPackage = pkg
         val job = Runnable {
             pendingShow = null
@@ -473,7 +525,6 @@ class TriggerAccessibilityService : AccessibilityService() {
         }
         pendingShow = job
         handler.postDelayed(job, delay.toLong())
-        log { "SHOW scheduled pkg=$pkg delay=${delay}ms" }
     }
 
     private fun startTriggeredOverlay(pkg: String) {
