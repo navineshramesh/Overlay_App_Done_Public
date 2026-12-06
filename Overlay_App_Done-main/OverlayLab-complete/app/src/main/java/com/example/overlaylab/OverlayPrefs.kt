@@ -1,3 +1,4 @@
+
 package com.example.overlaylab
 
 import android.content.Context
@@ -32,7 +33,7 @@ object OverlayPrefs {
     const val DEFAULT_Y = 600
     const val DEFAULT_WIDTH_DP = 200
     const val DEFAULT_HEIGHT_DP = 200
-    const val DEFAULT_OPACITY_PERCENT = 80
+    const val DEFAULT_OPACITY_PERCENT = 100
     const val DEFAULT_TRIGGER_BUTTON_TEXT = "Sides"
     const val DEFAULT_APPEAR_DELAY_MS = 250
     const val DEFAULT_AUTO_HIDE_APP_EXIT = true
@@ -43,5 +44,8 @@ object OverlayPrefs {
     const val MAX_APPEAR_DELAY_MS = 5000
 
     fun of(context: Context): SharedPreferences =
-        context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(
+            FILE,
+            Context.MODE_PRIVATE
+        )
 }
