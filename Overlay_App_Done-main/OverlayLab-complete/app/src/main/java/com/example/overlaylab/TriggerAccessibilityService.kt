@@ -22,15 +22,15 @@ import java.util.Locale
 /**
  * Accessibility state machine for native views and WebView/virtual-DOM screens.
  *
- * It never consumes key events. TYPE_VIEW_SCROLLED is intentionally ignored.
- * Accessibility-tree scanning is necessarily best-effort: custom canvases that expose no
- * meaningful nodes cannot be classified by an AccessibilityService.
+ * TYPE_VIEW_SCROLLED is intentionally ignored so scrolling does not hide the overlay.
+ * Screens that expose no useful accessibility nodes cannot be classified reliably.
  */
 class TriggerAccessibilityService : AccessibilityService() {
 
     companion object {
         private const val SYSTEM_UI = "com.android.systemui"
         private const val ANDROID = "android"
+
         private const val SCAN_INTERVAL_MS = 120L
         private const val TRAILING_SCAN_DELAY_MS = 140L
         private const val MAX_SCAN_WALL_TIME_MS = 25L
@@ -73,40 +73,44 @@ class TriggerAccessibilityService : AccessibilityService() {
 
     private var pendingShow: Runnable? = null
     private var pendingPackage: String? = null
+    private var trailingScan: Runnable? = null
+
     private var activeTargetPackage: String? = null
     private var overlayShownAt = 0L
+
     private var lastScanAt = 0L
     private var lastInteractionAt = 0L
     private var lastContentMatchAt = 0L
-    private var trailingScan: Runnable? = null
+    private var lastObservedRootPackage: String? = null
 
     private var homePackage: String? = null
+    private var inputMethodPackages: Set<String> = emptySet()
 
-    private fun autoTriggerEnabled() =
+    private fun autoTriggerEnabled(): Boolean =
         prefs.getBoolean(OverlayPrefs.KEY_AUTO_TRIGGER, false)
 
-    private fun triggerText() =
+    private fun triggerText(): String =
         prefs.getString(
             OverlayPrefs.KEY_TRIGGER_BUTTON_TEXT,
             OverlayPrefs.DEFAULT_TRIGGER_BUTTON_TEXT
         )?.trim().orEmpty()
 
-    private fun targetFilter() =
+    private fun targetFilter(): String =
         prefs.getString(OverlayPrefs.KEY_TARGET_PACKAGE_FILTER, "")?.trim().orEmpty()
 
-    private fun hideOnNavigation() =
+    private fun hideOnNavigation(): Boolean =
         prefs.getBoolean(
             OverlayPrefs.KEY_AUTO_HIDE_NAV_CHANGE,
             OverlayPrefs.DEFAULT_AUTO_HIDE_NAV_CHANGE
         )
 
-    private fun hideOnAppExit() =
+    private fun hideOnAppExit(): Boolean =
         prefs.getBoolean(
             OverlayPrefs.KEY_AUTO_HIDE_APP_EXIT,
             OverlayPrefs.DEFAULT_AUTO_HIDE_APP_EXIT
         )
 
-    private fun debugEnabled() =
+    private fun debugEnabled(): Boolean =
         prefs.getBoolean(OverlayPrefs.KEY_DEBUG_LOG, false)
 
     private inline fun log(message: () -> String) {
@@ -115,11 +119,18 @@ class TriggerAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+
         homePackage = runCatching {
             val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
             packageManager.resolveActivity(home, 0)?.activityInfo?.packageName
         }.getOrNull()
-        log { "SERVICE connected" }
+
+        inputMethodPackages = runCatching {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.enabledInputMethodList.map { it.packageName }.toSet()
+        }.getOrDefault(emptySet())
+
+        log { "SERVICE connected home=$homePackage" }
     }
 
     override fun onInterrupt() {}
@@ -131,18 +142,21 @@ class TriggerAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         event ?: return
-        val pkg = event.packageName?.toString() ?: return
 
-        // These exclusions must precede all app-exit/show/hide handling.
-        if (isIgnoredPackage(pkg)) return
+        val pkg = event.packageName?.toString()
 
-        // Once SHOW is queued, do not let subsequent WebView event storms compete with it.
-        if (pendingPackage != null && (
-                event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
-                event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED ||
-                event.eventType == AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED
-            )
-        ) return
+        // Ignore our own overlay before checking the root window. It must never
+        // be mistaken for the app that the user has exited.
+        if (pkg == packageName) return
+
+        // Keyboard windows are also excluded from exit detection.
+        if (pkg != null && isKeyboardPackage(pkg)) return
+
+        // Exit detection deliberately runs before SystemUI/home exclusions.
+        // Home and Recents are the events that must stop an active triggered overlay.
+        handleExitSignals(event, pkg)
+
+        if (pkg == null || isIgnoredNonExitPackage(pkg)) return
 
         if (!autoTriggerEnabled()) {
             cancelPendingShow()
@@ -154,29 +168,43 @@ class TriggerAccessibilityService : AccessibilityService() {
             cancelPendingShow()
             return
         }
+
         if (!matchesTargetFilter(pkg)) return
 
+        // A scheduled SHOW has priority over the WebView event stream. In particular,
+        // content-change/focus storms must not keep doing accessibility tree work.
+        if (pendingPackage != null && (
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED ||
+                event.eventType == AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED
+            )
+        ) {
+            return
+        }
+
         when (event.eventType) {
-            AccessibilityEvent.TYPE_VIEW_CLICKED -> handleClick(event, pkg, needle)
+            AccessibilityEvent.TYPE_VIEW_CLICKED -> {
+                handleClick(event, pkg, needle)
+            }
+
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED -> {
                 lastInteractionAt = SystemClock.uptimeMillis()
                 scanActiveWindowThrottled(pkg, needle)
             }
+
             AccessibilityEvent.TYPE_VIEW_SELECTED -> {
                 lastInteractionAt = SystemClock.uptimeMillis()
                 handleSelection(event, pkg, needle)
                 scanActiveWindowThrottled(pkg, needle)
             }
+
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                    handleWindowStateChange(event, pkg)
-                    if (activeTargetPackage != null && pkg != activeTargetPackage) return
-                }
                 scanActiveWindowThrottled(pkg, needle)
             }
-            // Scrolling is not a navigation signal.
+
+            // Scrolling is never treated as a navigation event.
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> Unit
         }
     }
@@ -184,23 +212,46 @@ class TriggerAccessibilityService : AccessibilityService() {
     override fun onKeyEvent(event: KeyEvent): Boolean {
         if (event.keyCode == KeyEvent.KEYCODE_BACK &&
             event.action == KeyEvent.ACTION_UP &&
-            activeTargetPackage != null &&
-            pastHideGrace()
+            trackedTargetPackage() != null &&
+            hideOnAppExit()
         ) {
-            log { "HIDE reason=BACK pkg=$activeTargetPackage" }
+            log { "HIDE reason=BACK pkg=${trackedTargetPackage()}" }
             stopTriggeredOverlay("BACK")
         }
         return false
     }
 
-    private fun isIgnoredPackage(pkg: String): Boolean {
-        if (pkg == packageName || pkg == SYSTEM_UI || pkg == ANDROID) return true
-        if (pkg == homePackage) return true
+    /**
+     * The currently active target is authoritative for show/hide state.
+     * OverlayService.triggeredBy is used only as a recovery hint for app-exit
+     * detection if the accessibility service has been recreated.
+     */
+    private fun trackedTargetPackage(): String? =
+        activeTargetPackage
+            ?: OverlayService.triggeredBy?.takeIf { OverlayService.isRunning }
+
+    private fun ownerPackage(): String? =
+        pendingPackage ?: activeTargetPackage
+
+    private fun pastHideGrace(): Boolean =
+        overlayShownAt == 0L ||
+            SystemClock.uptimeMillis() - overlayShownAt > HIDE_GRACE_MS
+
+    private fun isKeyboardPackage(pkg: String): Boolean {
+        if (pkg in inputMethodPackages) return true
+
+        // Covers an IME change before the cached package list is refreshed.
         return runCatching {
             val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
             imm.enabledInputMethodList.any { it.packageName == pkg }
         }.getOrDefault(false)
     }
+
+    private fun isIgnoredNonExitPackage(pkg: String): Boolean =
+        pkg == SYSTEM_UI ||
+            pkg == ANDROID ||
+            pkg == homePackage ||
+            pkg == packageName
 
     private fun matchesTargetFilter(pkg: String): Boolean {
         val filter = targetFilter()
@@ -209,71 +260,201 @@ class TriggerAccessibilityService : AccessibilityService() {
             pkg.startsWith(filter, ignoreCase = true)
     }
 
-    private fun ownerPackage(): String? =
-        pendingPackage ?: activeTargetPackage ?: OverlayService.triggeredBy
+    /**
+     * Handles app exits before SystemUI and launcher packages are filtered out.
+     * This intentionally does not apply the 1-second navigation grace period:
+     * leaving the app is an immediate hide condition.
+     */
+    private fun handleExitSignals(event: AccessibilityEvent, eventPackage: String?) {
+        val target = trackedTargetPackage() ?: return
+        if (!hideOnAppExit()) return
 
-    private fun pastHideGrace(): Boolean =
-        overlayShownAt == 0L || SystemClock.uptimeMillis() - overlayShownAt > HIDE_GRACE_MS
+        val isWindowEvent =
+            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
 
-    private fun handleWindowStateChange(event: AccessibilityEvent, pkg: String) {
-        val owner = ownerPackage() ?: return
-        if (pkg == owner) return
-        if (!hideOnAppExit() || !pastHideGrace()) return
-        // isIgnoredPackage() above already filtered SystemUI, keyboards and launcher packages.
-        log { "HIDE reason=APP_EXIT from=$owner to=$pkg class=${event.className}" }
-        stopTriggeredOverlay("APP_EXIT")
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (eventPackage == homePackage && homePackage != null) {
+                log { "HIDE reason=HOME_EXIT from=$target" }
+                stopTriggeredOverlay("HOME_EXIT")
+                return
+            }
+
+            if (eventPackage == SYSTEM_UI && isRecentsWindow(event)) {
+                log { "HIDE reason=RECENTS_EXIT class=${event.className}" }
+                stopTriggeredOverlay("RECENTS_EXIT")
+                return
+            }
+
+            // A different real application becoming the foreground window means
+            // the target app has been exited or replaced.
+            if (eventPackage != null &&
+                eventPackage != target &&
+                eventPackage != packageName &&
+                eventPackage != SYSTEM_UI &&
+                eventPackage != ANDROID &&
+                eventPackage != homePackage &&
+                !isKeyboardPackage(eventPackage)
+            ) {
+                log {
+                    "HIDE reason=APP_EXIT from=$target to=$eventPackage " +
+                        "class=${event.className}"
+                }
+                stopTriggeredOverlay("APP_EXIT")
+                return
+            }
+        }
+
+        if (!isWindowEvent) return
+
+        val root = rootInActiveWindow ?: return
+        val rootPackage: String?
+        val rootClass: String
+        try {
+            rootPackage = root.packageName?.toString()
+            rootClass = root.className?.toString().orEmpty()
+        } finally {
+            root.recycle()
+        }
+
+        if (rootPackage.isNullOrBlank() ||
+            rootPackage == target ||
+            rootPackage == packageName ||
+            rootPackage == ANDROID ||
+            isKeyboardPackage(rootPackage)
+        ) {
+            return
+        }
+
+        if (rootPackage == homePackage && homePackage != null) {
+            log { "HIDE reason=HOME_EXIT root=$rootPackage" }
+            stopTriggeredOverlay("HOME_EXIT")
+            return
+        }
+
+        if (rootPackage == SYSTEM_UI) {
+            if (isRecentsWindow(event) || isRecentsClass(rootClass)) {
+                log {
+                    "HIDE reason=RECENTS_EXIT root=$rootPackage " +
+                        "class=${event.className} rootClass=$rootClass"
+                }
+                stopTriggeredOverlay("RECENTS_EXIT")
+            }
+            // Do not mistake the notification shade, volume UI or transient
+            // SystemUI surfaces for leaving the target application.
+            return
+        }
+
+        log { "HIDE reason=ROOT_PKG_EXIT from=$target to=$rootPackage" }
+        stopTriggeredOverlay("ROOT_PKG_EXIT")
     }
 
-    private fun handleClick(event: AccessibilityEvent, pkg: String, needle: String) {
+    private fun isRecentsWindow(event: AccessibilityEvent): Boolean {
+        val eventClass = event.className?.toString().orEmpty()
+        val lower = eventClass.lowercase(Locale.ROOT)
+
+        if (lower.contains("notificationshade") ||
+            lower.contains("notification_shade") ||
+            lower.contains("volume") ||
+            lower.contains("toast")
+        ) {
+            return false
+        }
+
+        return event.isFullScreen || isRecentsClass(eventClass)
+    }
+
+    private fun isRecentsClass(className: String): Boolean {
+        val lower = className.lowercase(Locale.ROOT)
+        return lower.contains("recents") ||
+            lower.contains("launcher") ||
+            lower.contains("overview") ||
+            lower.contains("taskstack")
+    }
+
+    private fun handleClick(
+        event: AccessibilityEvent,
+        pkg: String,
+        needle: String
+    ) {
         lastInteractionAt = SystemClock.uptimeMillis()
+
         val labels = collectEventLabels(event)
         val isTrigger = labels.any { labelMatches(it, needle) }
         log { "CLICK pkg=$pkg labels=$labels trigger=$isTrigger" }
 
         val owner = ownerPackage()
         if (isTrigger) {
-            if (owner == null) scheduleShow(pkg)
-            else if (owner == pkg) {
+            if (owner == null || (activeTargetPackage == null && OverlayService.isRunning)) {
+                scheduleShow(pkg)
+            } else if (owner == pkg) {
                 lastContentMatchAt = SystemClock.uptimeMillis()
                 log { "CONTENT_MATCH source=CLICK pkg=$pkg" }
             }
             return
         }
 
-        if (owner == pkg && hideOnNavigation() && pastHideGrace() &&
+        if (owner == pkg &&
+            hideOnNavigation() &&
+            pastHideGrace() &&
             isBoundedInteractiveClick(event)
         ) {
             stopTriggeredOverlay("NON_TRIGGER_CLICK")
         }
     }
 
-    private fun handleSelection(event: AccessibilityEvent, pkg: String, needle: String) {
+    private fun handleSelection(
+        event: AccessibilityEvent,
+        pkg: String,
+        needle: String
+    ) {
         val labels = collectEventLabels(event)
         val trigger = labels.any { labelMatches(it, needle) }
+
         val source = event.source
         val selected = try {
-            source != null && (source.isSelected || source.isChecked || source.isFocused)
+            source != null &&
+                (source.isSelected || source.isChecked || source.isFocused)
         } finally {
             source?.recycle()
         }
-        log { "SELECTED pkg=$pkg labels=$labels selected=$selected trigger=$trigger" }
 
-        if (trigger && selected) {
+        log {
+            "SELECTED pkg=$pkg labels=$labels " +
+                "selected=$selected trigger=$trigger"
+        }
+
+        // TYPE_VIEW_SELECTED itself is explicit evidence of selection. WebViews can
+        // emit it before the source node's selected property is updated.
+        if (trigger) {
             lastContentMatchAt = SystemClock.uptimeMillis()
-            if (ownerPackage() == null) scheduleShow(pkg)
-        } else if (ownerPackage() == pkg && selected && hideOnNavigation() && pastHideGrace()) {
+            if (ownerPackage() == null ||
+                (activeTargetPackage == null && OverlayService.isRunning)
+            ) {
+                scheduleShow(pkg)
+            } else if (ownerPackage() == pkg) {
+                log { "CONTENT_MATCH source=SELECTED pkg=$pkg" }
+            }
+        } else if (ownerPackage() == pkg &&
+            selected &&
+            hideOnNavigation() &&
+            pastHideGrace()
+        ) {
             stopTriggeredOverlay("OTHER_SELECTION")
         }
     }
 
     private fun collectEventLabels(event: AccessibilityEvent): Set<String> {
         val labels = LinkedHashSet<String>()
+
         event.text?.forEach { addLabel(labels, it) }
         addLabel(labels, event.contentDescription)
+
         val source = event.source ?: return labels
         try {
             addLabel(labels, source.text)
             addLabel(labels, source.contentDescription)
+
             for (i in 0 until minOf(source.childCount, 8)) {
                 val child = source.getChild(i) ?: continue
                 try {
@@ -286,6 +467,7 @@ class TriggerAccessibilityService : AccessibilityService() {
         } finally {
             source.recycle()
         }
+
         return labels
     }
 
@@ -298,24 +480,37 @@ class TriggerAccessibilityService : AccessibilityService() {
             label.length <= (needle.length + 48).coerceAtLeast(64)
 
     private fun isBoundedInteractiveClick(event: AccessibilityEvent): Boolean {
-        val dm = resources.displayMetrics
-        val screenWidth = dm.widthPixels.coerceAtLeast(1)
-        val screenHeight = dm.heightPixels.coerceAtLeast(1)
+        val metrics = resources.displayMetrics
+        val screenWidth = metrics.widthPixels.coerceAtLeast(1)
+        val screenHeight = metrics.heightPixels.coerceAtLeast(1)
+
         var node = event.source ?: return false
         var depth = 0
+
         try {
             while (depth <= 2) {
                 val bounds = Rect()
                 node.getBoundsInScreen(bounds)
+
                 val bounded = !bounds.isEmpty &&
                     bounds.width() < screenWidth * 0.90f &&
                     bounds.height() < screenHeight * 0.90f
-                val cls = node.className?.toString()?.lowercase(Locale.ROOT).orEmpty()
-                val interactive = node.isClickable || node.isCheckable ||
-                    node.isSelected || node.isFocusable ||
-                    cls.contains("button") || cls.contains("tab") ||
-                    cls.contains("spinner") || cls.contains("menu")
+
+                val className =
+                    node.className?.toString()?.lowercase(Locale.ROOT).orEmpty()
+
+                val interactive =
+                    node.isClickable ||
+                        node.isCheckable ||
+                        node.isSelected ||
+                        node.isFocusable ||
+                        className.contains("button") ||
+                        className.contains("tab") ||
+                        className.contains("spinner") ||
+                        className.contains("menu")
+
                 if (bounded && interactive) return true
+
                 val parent = node.parent
                 node.recycle()
                 node = parent ?: return false
@@ -324,34 +519,61 @@ class TriggerAccessibilityService : AccessibilityService() {
         } finally {
             runCatching { node.recycle() }
         }
+
         return false
     }
 
     private fun scanActiveWindowThrottled(pkg: String, needle: String) {
+        // Obtain the root first so an app transition resets the throttle. This makes
+        // the first selection in a newly opened app eligible for an immediate scan.
+        val root = rootInActiveWindow ?: return
+        val rootPackage = try {
+            root.packageName?.toString()
+        } catch (_: Exception) {
+            null
+        }
+
+        if (rootPackage == pkg && lastObservedRootPackage != pkg) {
+            lastScanAt = 0L
+            log { "SCAN root-entered pkg=$pkg; throttle reset" }
+        }
+        lastObservedRootPackage = rootPackage
+
         val now = SystemClock.uptimeMillis()
         if (now - lastScanAt < SCAN_INTERVAL_MS) {
+            root.recycle()
             scheduleTrailingScan(pkg, needle)
             return
         }
-        lastScanAt = now
-        trailingScan?.let(handler::removeCallbacks)
-        trailingScan = null
 
-        val root = rootInActiveWindow ?: return
+        lastScanAt = now
+
         val state = try {
-            if (root.packageName?.toString() == pkg) scanWindow(root, needle)
-            else WindowState()
+            if (rootPackage == pkg) {
+                scanWindow(root, needle)
+            } else {
+                WindowState()
+            }
         } finally {
             root.recycle()
         }
 
         if (state.nodeCount == 0) return
+
         val owner = ownerPackage()
         if (owner == null) {
-            val recentInteraction = now - lastInteractionAt <= RECENT_INTERACTION_MS
-            val showMatch = state.triggerSelected || state.triggerHeading ||
-                (recentInteraction && state.triggerPresent &&
-                    !state.otherSelected && !state.otherHeading)
+            val recentInteraction =
+                now - lastInteractionAt <= RECENT_INTERACTION_MS
+
+            val showMatch =
+                state.triggerSelected ||
+                    state.triggerHeading ||
+                    (
+                        recentInteraction &&
+                            state.triggerPresent &&
+                            !state.otherSelected &&
+                            !state.otherHeading
+                        )
 
             if (showMatch) {
                 log {
@@ -366,9 +588,10 @@ class TriggerAccessibilityService : AccessibilityService() {
 
         if (owner != pkg || !hideOnNavigation() || !pastHideGrace()) return
 
-        // Positive evidence of another selected tab or a different primary page heading wins.
-        // Unknown/empty trees are deliberately not interpreted as navigation.
+        // Unknown/empty trees are not treated as navigation. Only positive evidence
+        // of a different selected tab or page heading hides the overlay.
         if (state.triggerSelected || state.triggerHeading) return
+
         if (state.otherSelected) {
             stopTriggeredOverlay("WEB_OTHER_TAB_SELECTED")
         } else if (state.otherHeading) {
@@ -376,11 +599,32 @@ class TriggerAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun scanWindow(root: AccessibilityNodeInfo, needle: String): WindowState {
+    private fun scheduleTrailingScan(pkg: String, needle: String) {
+        if (pendingPackage != null || trailingScan != null) return
+
+        val job = Runnable {
+            trailingScan = null
+            if (pendingPackage == null &&
+                autoTriggerEnabled() &&
+                matchesTargetFilter(pkg)
+            ) {
+                scanActiveWindowThrottled(pkg, needle)
+            }
+        }
+
+        trailingScan = job
+        handler.postDelayed(job, TRAILING_SCAN_DELAY_MS)
+    }
+
+    private fun scanWindow(
+        root: AccessibilityNodeInfo,
+        needle: String
+    ): WindowState {
         val result = WindowState()
         val screenHeight = resources.displayMetrics.heightPixels.coerceAtLeast(1)
         val scanStartMs = SystemClock.uptimeMillis()
         val earlyExit = activeTargetPackage == null
+
         walkNode(
             node = root,
             needle = needle,
@@ -392,6 +636,7 @@ class TriggerAccessibilityService : AccessibilityService() {
             earlyExit = earlyExit,
             scanStartMs = scanStartMs
         )
+
         return result
     }
 
@@ -415,6 +660,7 @@ class TriggerAccessibilityService : AccessibilityService() {
         val text = node.text?.toString()?.trim().orEmpty()
         val description = node.contentDescription?.toString()?.trim().orEmpty()
         val labels = listOf(text, description).filter { it.isNotBlank() }
+
         val triggerLabel = labels.any { labelMatches(it, needle) }
         val selected = node.isSelected || node.isChecked
         val focused = node.isFocused || node.isAccessibilityFocused
@@ -429,31 +675,53 @@ class TriggerAccessibilityService : AccessibilityService() {
 
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
-        val topProminent = !bounds.isEmpty && bounds.top >= 0 &&
-            bounds.top < screenHeight * 0.30f &&
-            bounds.height() < screenHeight * 0.22f
+
+        val topProminent =
+            !bounds.isEmpty &&
+                bounds.top >= 0 &&
+                bounds.top < screenHeight * 0.30f &&
+                bounds.height() < screenHeight * 0.22f
+
         val className = node.className?.toString().orEmpty()
-        val textNode = className.contains("TextView", true) ||
-            className.contains("text", true) ||
-            (Build.VERSION.SDK_INT >= 28 && node.isHeading)
+        val textNode =
+            className.contains("TextView", ignoreCase = true) ||
+                className.contains("text", ignoreCase = true) ||
+                (Build.VERSION.SDK_INT >= 28 && node.isHeading)
 
         if (topProminent && textNode && !insideNav) {
-            if (triggerLabel) out.triggerHeading = true
-            else if (labels.any { it.length in 2..100 }) out.otherHeading = true
+            if (triggerLabel) {
+                out.triggerHeading = true
+            } else if (labels.any { it.length in 2..100 }) {
+                out.otherHeading = true
+            }
         }
 
-        if (earlyExit && (out.triggerHeading || out.triggerSelected) &&
-            !out.otherSelected && !out.otherHeading
-        ) return
+        // During a show scan, the target heading/selected tab is sufficient.
+        // Stop descending immediately instead of traversing the rest of a WebView tree.
+        if (earlyExit &&
+            (out.triggerHeading || out.triggerSelected) &&
+            !out.otherSelected &&
+            !out.otherHeading
+        ) {
+            return
+        }
 
         val childInsideNav = insideNav || isNavigationContainer(node)
+
         for (i in 0 until minOf(node.childCount, 100)) {
             if (budget[0] <= 0 ||
                 SystemClock.uptimeMillis() - scanStartMs > MAX_SCAN_WALL_TIME_MS
-            ) break
-            if (earlyExit && (out.triggerHeading || out.triggerSelected) &&
-                !out.otherSelected && !out.otherHeading
-            ) break
+            ) {
+                break
+            }
+
+            if (earlyExit &&
+                (out.triggerHeading || out.triggerSelected) &&
+                !out.otherSelected &&
+                !out.otherHeading
+            ) {
+                break
+            }
 
             val child = node.getChild(i) ?: continue
             try {
@@ -474,43 +742,44 @@ class TriggerAccessibilityService : AccessibilityService() {
         }
     }
 
-    /** Propagate navigation-container state down the tree; no parent-node IPC calls. */
+    /**
+     * Navigation ancestry is propagated from parent to child. No node.parent
+     * IPC calls are made while walking the tree.
+     */
     private fun isNavigationContainer(node: AccessibilityNodeInfo): Boolean {
-        val cls = node.className?.toString()?.lowercase(Locale.ROOT).orEmpty()
-        val id = node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
-        return cls.contains("navigation") ||
-            cls.contains("tablayout") ||
-            cls.contains("tabbar") ||
-            cls.contains("bottomnavigation") ||
-            cls.contains("segmented") ||
-            id.contains("navigation") ||
-            id.contains("tabbar") ||
-            id.contains("bottom_nav")
-    }
+        val className =
+            node.className?.toString()?.lowercase(Locale.ROOT).orEmpty()
+        val viewId =
+            node.viewIdResourceName?.lowercase(Locale.ROOT).orEmpty()
 
-    private fun scheduleTrailingScan(pkg: String, needle: String) {
-        if (pendingPackage != null || trailingScan != null) return
-        val job = Runnable {
-            trailingScan = null
-            if (pendingPackage == null && autoTriggerEnabled() && matchesTargetFilter(pkg)) {
-                scanActiveWindowThrottled(pkg, needle)
-            }
-        }
-        trailingScan = job
-        handler.postDelayed(job, TRAILING_SCAN_DELAY_MS)
+        return className.contains("navigation") ||
+            className.contains("tablayout") ||
+            className.contains("tabbar") ||
+            className.contains("bottomnavigation") ||
+            className.contains("segmented") ||
+            viewId.contains("navigation") ||
+            viewId.contains("tabbar") ||
+            viewId.contains("bottom_nav")
     }
 
     private fun scheduleShow(pkg: String) {
-        if (ownerPackage() == pkg || OverlayService.isRunning) return
+        if (activeTargetPackage == pkg || pendingPackage == pkg) return
+
+        // A running OverlayService with no active accessibility owner is stale/manual
+        // state, not a reason to discard a fresh explicit target selection.
+        if (OverlayService.isRunning && activeTargetPackage != null) return
+
         cancelPendingShow()
+
         val delay = prefs.getInt(
             OverlayPrefs.KEY_APPEAR_DELAY_MS,
             OverlayPrefs.DEFAULT_APPEAR_DELAY_MS
         ).coerceIn(0, OverlayPrefs.MAX_APPEAR_DELAY_MS)
 
         log { "SHOW scheduled pkg=$pkg delay=${delay}ms" }
+
         if (delay <= 20) {
-            // Bypass a potentially backlogged main-looper queue for near-zero delays.
+            // Do not enqueue a near-immediate show behind a busy main-looper queue.
             pendingShow = null
             pendingPackage = null
             startTriggeredOverlay(pkg)
@@ -518,21 +787,25 @@ class TriggerAccessibilityService : AccessibilityService() {
         }
 
         pendingPackage = pkg
+
         val job = Runnable {
             pendingShow = null
             pendingPackage = null
             startTriggeredOverlay(pkg)
         }
+
         pendingShow = job
         handler.postDelayed(job, delay.toLong())
     }
 
     private fun startTriggeredOverlay(pkg: String) {
         if (!autoTriggerEnabled() || !matchesTargetFilter(pkg)) return
+
         if (!Settings.canDrawOverlays(this)) {
             log { "SHOW skipped: overlay permission missing" }
             return
         }
+
         if (!File(filesDir, OverlayPrefs.IMAGE_FILE).exists()) {
             log { "SHOW skipped: no image selected" }
             return
@@ -540,12 +813,17 @@ class TriggerAccessibilityService : AccessibilityService() {
 
         activeTargetPackage = pkg
         overlayShownAt = SystemClock.uptimeMillis()
+
         val intent = Intent(this, OverlayService::class.java)
             .setAction(OverlayService.ACTION_START)
             .putExtra(OverlayService.EXTRA_TRIGGER_PKG, pkg)
+
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
-            else startService(intent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(intent)
+            } else {
+                startService(intent)
+            }
             log { "SHOW pkg=$pkg" }
         } catch (e: Exception) {
             activeTargetPackage = null
@@ -557,6 +835,7 @@ class TriggerAccessibilityService : AccessibilityService() {
     private fun cancelPendingShow() {
         trailingScan?.let(handler::removeCallbacks)
         pendingShow?.let(handler::removeCallbacks)
+
         pendingShow = null
         pendingPackage = null
         trailingScan = null
@@ -564,8 +843,11 @@ class TriggerAccessibilityService : AccessibilityService() {
 
     private fun stopTriggeredOverlay(reason: String) {
         cancelPendingShow()
+
         activeTargetPackage = null
         overlayShownAt = 0L
+        OverlayService.triggeredBy = null
+
         log { "HIDE reason=$reason" }
         stopService(Intent(this, OverlayService::class.java))
     }
