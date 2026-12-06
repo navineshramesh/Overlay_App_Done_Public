@@ -75,6 +75,8 @@ class TriggerAccessibilityService : AccessibilityService() {
     private var lastScanAt = 0L
     private var lastInteractionAt = 0L
     private var lastContentMatchAt = 0L
+    private var trailingScan: Runnable? = null
+
     private var homePackage: String? = null
 
     private fun autoTriggerEnabled() =
