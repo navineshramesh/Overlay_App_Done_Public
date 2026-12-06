@@ -30,7 +30,7 @@ class TriggerAccessibilityService : AccessibilityService() {
     companion object {
         private const val SYSTEM_UI = "com.android.systemui"
         private const val ANDROID = "android"
-        private const val SCAN_INTERVAL_MS = 250L
+        private const val SCAN_INTERVAL_MS = 50L
         private const val HIDE_GRACE_MS = 1_000L
         private const val RECENT_INTERACTION_MS = 1_500L
         private const val MAX_SCAN_NODES = 900
