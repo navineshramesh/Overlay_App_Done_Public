@@ -146,6 +146,11 @@ class TriggerAccessibilityService : AccessibilityService() {
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_VIEW_CLICKED -> handleClick(event, pkg, needle)
+            AccessibilityEvent.TYPE_VIEW_FOCUSED,
+            AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED -> {
+              lastInteractionAt = SystemClock.uptimeMillis()
+              scanActiveWindowThrottled(pkg, needle)
+            }
             AccessibilityEvent.TYPE_VIEW_SELECTED -> {
                 lastInteractionAt = SystemClock.uptimeMillis()
                 handleSelection(event, pkg, needle)
@@ -334,7 +339,8 @@ class TriggerAccessibilityService : AccessibilityService() {
         if (owner == null) {
             val recentInteraction = now - lastInteractionAt <= RECENT_INTERACTION_MS
             val showMatch = state.triggerSelected || state.triggerHeading ||
-                (state.triggerPresent && !state.otherSelected && !state.otherHeading)
+                (recentInteraction && state.triggerPresent && !state.otherSelected && !state.otherHeading)
+
 
             if (showMatch) {
                 log { "CONTENT_MATCH pkg=$pkg selected=${state.triggerSelected} heading=${state.triggerHeading} recent=$recentInteraction" }
