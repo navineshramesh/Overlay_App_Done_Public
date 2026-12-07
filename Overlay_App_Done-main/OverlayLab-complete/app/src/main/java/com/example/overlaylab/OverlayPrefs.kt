@@ -1,3 +1,4 @@
+
 package com.example.overlaylab
 
 import android.content.Context
@@ -17,7 +18,6 @@ object OverlayPrefs {
     const val KEY_LOCK_ASPECT = "lock_aspect"
     const val KEY_ASPECT = "aspect"
     const val KEY_TOUCH_THROUGH = "touch_through"
-    const val KEY_LOCK_POSITION = "lock_position"
     const val KEY_IMAGE_VERSION = "image_version"
 
     // Auto-trigger
@@ -38,12 +38,14 @@ object OverlayPrefs {
     const val DEFAULT_APPEAR_DELAY_MS = 250
     const val DEFAULT_AUTO_HIDE_APP_EXIT = true
     const val DEFAULT_AUTO_HIDE_NAV_CHANGE = true
-    const val DEFAULT_LOCK_POSITION = true
 
     const val MIN_DP = 20
     const val MAX_DP = 600
     const val MAX_APPEAR_DELAY_MS = 5000
 
     fun of(context: Context): SharedPreferences =
-        context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences(
+            FILE,
+            Context.MODE_PRIVATE
+        )
 }
