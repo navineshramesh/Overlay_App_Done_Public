@@ -74,6 +74,7 @@ class TriggerAccessibilityService : AccessibilityService() {
     private var pendingShow: Runnable? = null
     private var pendingPackage: String? = null
     private var trailingScan: Runnable? = null
+    private var resumeFollowUpScan: Runnable? = null
 
     private var activeTargetPackage: String? = null
     private var overlayShownAt = 0L
@@ -534,8 +535,12 @@ class TriggerAccessibilityService : AccessibilityService() {
         }
 
         if (rootPackage == pkg && lastObservedRootPackage != pkg) {
+            // Entering/resuming the target app is itself fresh evidence that its
+            // currently visible tab should be evaluated, even without a new tap.
+            lastInteractionAt = SystemClock.uptimeMillis()
             lastScanAt = 0L
-            log { "SCAN root-entered pkg=$pkg; throttle reset" }
+            scheduleResumeFollowUpScan(pkg, needle)
+            log { "SCAN root-entered pkg=$pkg; interaction and throttle reset" }
         }
         lastObservedRootPackage = rootPackage
 
@@ -614,6 +619,28 @@ class TriggerAccessibilityService : AccessibilityService() {
 
         trailingScan = job
         handler.postDelayed(job, TRAILING_SCAN_DELAY_MS)
+    }
+
+    /**
+     * One delayed second look for WebViews that publish selected/heading metadata
+     * shortly after the foreground window transition. It does not change the
+     * normal scanner cadence or tree-walk limits.
+     */
+    private fun scheduleResumeFollowUpScan(pkg: String, needle: String) {
+        if (resumeFollowUpScan != null) return
+
+        val job = Runnable {
+            resumeFollowUpScan = null
+            if (pendingPackage == null &&
+                autoTriggerEnabled() &&
+                matchesTargetFilter(pkg)
+            ) {
+                scanActiveWindowThrottled(pkg, needle)
+            }
+        }
+
+        resumeFollowUpScan = job
+        handler.postDelayed(job, 200L)
     }
 
     private fun scanWindow(
@@ -835,10 +862,12 @@ class TriggerAccessibilityService : AccessibilityService() {
     private fun cancelPendingShow() {
         trailingScan?.let(handler::removeCallbacks)
         pendingShow?.let(handler::removeCallbacks)
+        resumeFollowUpScan?.let(handler::removeCallbacks)
 
         pendingShow = null
         pendingPackage = null
         trailingScan = null
+        resumeFollowUpScan = null
     }
 
     private fun stopTriggeredOverlay(reason: String) {
@@ -847,6 +876,9 @@ class TriggerAccessibilityService : AccessibilityService() {
         activeTargetPackage = null
         overlayShownAt = 0L
         OverlayService.triggeredBy = null
+        lastObservedRootPackage = null
+        lastScanAt = 0L
+        lastInteractionAt = 0L
 
         log { "HIDE reason=$reason" }
         stopService(Intent(this, OverlayService::class.java))
