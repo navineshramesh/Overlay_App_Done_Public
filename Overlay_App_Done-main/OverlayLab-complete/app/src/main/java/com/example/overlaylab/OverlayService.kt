@@ -12,6 +12,9 @@ import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.drawable.Icon
 import android.os.Build
@@ -60,6 +63,7 @@ class OverlayService : Service() {
     private var loadedVersion = -1L
     private var loadedWidthPx = 0
     private var loadedHeightPx = 0
+    private var loadedOpaqueMode: Boolean? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var applyPosted = false
@@ -73,6 +77,7 @@ class OverlayService : Service() {
         OverlayPrefs.KEY_LOCK_ASPECT,
         OverlayPrefs.KEY_ASPECT,
         OverlayPrefs.KEY_TOUCH_THROUGH,
+        OverlayPrefs.KEY_LOCK_POSITION,
         OverlayPrefs.KEY_IMAGE_VERSION
     )
 
@@ -165,6 +170,7 @@ class OverlayService : Service() {
         loadedVersion = -1L
         loadedWidthPx = 0
         loadedHeightPx = 0
+        loadedOpaqueMode = null
 
         super.onDestroy()
     }
@@ -203,8 +209,16 @@ class OverlayService : Service() {
             return
         }
 
-        val touchThrough =
+        // Automatically triggered overlays must never intercept touches or move.
+        val autoTriggered = triggeredBy != null
+        val configuredTouchThrough =
             prefs.getBoolean(OverlayPrefs.KEY_TOUCH_THROUGH, true)
+        val lockPosition = prefs.getBoolean(
+            OverlayPrefs.KEY_LOCK_POSITION,
+            OverlayPrefs.DEFAULT_LOCK_POSITION
+        )
+        val touchThrough = autoTriggered || configuredTouchThrough
+        val allowDragging = !autoTriggered && !configuredTouchThrough && !lockPosition
 
         val widthPx = dp(
             prefs.getInt(
@@ -259,35 +273,38 @@ class OverlayService : Service() {
                     alpha = 1.0f
                 }
 
-                if (!loadBitmapInto(view, imageVersion, widthPx, heightPx)) {
+                if (!loadBitmapInto(view, imageVersion, widthPx, heightPx, fullyOpaque)) {
                     stopSelf()
                     return
                 }
 
                 view.alpha = 1.0f
-                view.setOnTouchListener(
-                    if (touchThrough) null else touchListener
-                )
+                view.setOnTouchListener(if (allowDragging) touchListener else null)
 
                 params.format = windowPixelFormat(fullyOpaque)
                 windowManager.addView(view, params)
                 overlayView = view
             } else {
-                if (!loadBitmapInto(existing, imageVersion, widthPx, heightPx)) {
+                if (!loadBitmapInto(existing, imageVersion, widthPx, heightPx, fullyOpaque)) {
                     stopSelf()
                     return
                 }
 
                 // Keep the child view fully opaque. Overall opacity belongs to the window.
                 existing.alpha = 1.0f
-                existing.setOnTouchListener(
-                    if (touchThrough) null else touchListener
-                )
+                existing.setOnTouchListener(if (allowDragging) touchListener else null)
 
-                params.format = windowPixelFormat(fullyOpaque)
+                val oldFormat = params.format
+                val newFormat = windowPixelFormat(fullyOpaque)
+                params.format = newFormat
 
-                // Updating flags directly avoids removeView()/addView() and its reload delay.
-                windowManager.updateViewLayout(existing, params)
+                if (oldFormat != newFormat) {
+                    // Pixel format is a window-creation attribute on some Android builds.
+                    windowManager.removeView(existing)
+                    windowManager.addView(existing, params)
+                } else {
+                    windowManager.updateViewLayout(existing, params)
+                }
             }
         } catch (_: Exception) {
             stopSelf()
@@ -298,14 +315,12 @@ class OverlayService : Service() {
      * Opaque PixelFormat is safe only when the image itself has no alpha channel
      * and the requested window opacity is fully opaque.
      */
-    private fun windowPixelFormat(fullyOpaque: Boolean): Int {
-        val bitmapIsOpaque = cachedBitmap?.let { !it.hasAlpha() } == true
-        return if (fullyOpaque && bitmapIsOpaque) {
+    private fun windowPixelFormat(fullyOpaque: Boolean): Int =
+        if (fullyOpaque && cachedBitmap?.hasAlpha() == false) {
             PixelFormat.OPAQUE
         } else {
             PixelFormat.TRANSLUCENT
         }
-    }
 
     /**
      * Reuses the in-memory bitmap unless the source version or target dimensions changed.
@@ -315,7 +330,8 @@ class OverlayService : Service() {
         view: ImageView,
         version: Long,
         requestedWidthPx: Int,
-        requestedHeightPx: Int
+        requestedHeightPx: Int,
+        opaqueMode: Boolean
     ): Boolean {
         val current = cachedBitmap
 
@@ -323,7 +339,8 @@ class OverlayService : Service() {
             !current.isRecycled &&
             loadedVersion == version &&
             loadedWidthPx == requestedWidthPx &&
-            loadedHeightPx == requestedHeightPx
+            loadedHeightPx == requestedHeightPx &&
+            loadedOpaqueMode == opaqueMode
         ) {
             if (view.drawable == null) view.setImageBitmap(current)
             return true
@@ -352,14 +369,42 @@ class OverlayService : Service() {
         val decodeOptions = BitmapFactory.Options().apply {
             inJustDecodeBounds = false
             inSampleSize = sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inPreferredConfig = if (opaqueMode) {
+                Bitmap.Config.RGB_565
+            } else {
+                Bitmap.Config.ARGB_8888
+            }
             inDither = true
         }
 
-        val decoded = BitmapFactory.decodeFile(
+        val sourceBitmap = BitmapFactory.decodeFile(
             imageFile.absolutePath,
             decodeOptions
         ) ?: return false
+
+        // RGB_565 has no alpha channel. Draw over black to explicitly flatten
+        // transparent source pixels before the bitmap is attached to an OPAQUE window.
+        val decoded = if (opaqueMode && sourceBitmap.config != Bitmap.Config.RGB_565) {
+            Bitmap.createBitmap(
+                sourceBitmap.width,
+                sourceBitmap.height,
+                Bitmap.Config.RGB_565
+            ).also { flattened ->
+                val canvas = Canvas(flattened)
+                canvas.drawColor(Color.BLACK)
+                canvas.drawBitmap(
+                    sourceBitmap,
+                    0f,
+                    0f,
+                    Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
+                )
+                if (flattened !== sourceBitmap && !sourceBitmap.isRecycled) {
+                    sourceBitmap.recycle()
+                }
+            }
+        } else {
+            sourceBitmap
+        }
 
         // Attach the replacement before releasing the old cached allocation.
         view.setImageBitmap(decoded)
@@ -375,6 +420,7 @@ class OverlayService : Service() {
         loadedVersion = version
         loadedWidthPx = requestedWidthPx
         loadedHeightPx = requestedHeightPx
+        loadedOpaqueMode = opaqueMode
 
         return true
     }
