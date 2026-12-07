@@ -55,7 +55,6 @@ class MainActivity : Activity() {
     private lateinit var etX: EditText
     private lateinit var etY: EditText
     private lateinit var swTouchThrough: Switch
-    private lateinit var swLockPosition: Switch
 
     // Auto-trigger controls
     private lateinit var swAutoTrigger: Switch
@@ -109,7 +108,6 @@ class MainActivity : Activity() {
         etX = findViewById(R.id.etX)
         etY = findViewById(R.id.etY)
         swTouchThrough = findViewById(R.id.swTouchThrough)
-        swLockPosition = findViewById(R.id.swLockPosition)
 
         swAutoTrigger = findViewById(R.id.swAutoTrigger)
         tvAccStatus = findViewById(R.id.tvAccStatus)
@@ -167,11 +165,6 @@ class MainActivity : Activity() {
             if (updatingUi) return@setOnCheckedChangeListener
             prefs.edit().putBoolean(OverlayPrefs.KEY_TOUCH_THROUGH, checked).apply()
             updateLabels()
-        }
-
-        swLockPosition.setOnCheckedChangeListener { _, checked ->
-            if (updatingUi) return@setOnCheckedChangeListener
-            prefs.edit().putBoolean(OverlayPrefs.KEY_LOCK_POSITION, checked).apply()
         }
 
         swAutoTrigger.setOnCheckedChangeListener { _, checked ->
@@ -292,10 +285,6 @@ class MainActivity : Activity() {
             if (cbLock.isChecked != lock) cbLock.isChecked = lock
             val tt = prefs.getBoolean(OverlayPrefs.KEY_TOUCH_THROUGH, true)
             if (swTouchThrough.isChecked != tt) swTouchThrough.isChecked = tt
-            val lockPosition = prefs.getBoolean(
-                OverlayPrefs.KEY_LOCK_POSITION, OverlayPrefs.DEFAULT_LOCK_POSITION
-            )
-            if (swLockPosition.isChecked != lockPosition) swLockPosition.isChecked = lockPosition
 
             val auto = prefs.getBoolean(OverlayPrefs.KEY_AUTO_TRIGGER, false)
             if (swAutoTrigger.isChecked != auto) swAutoTrigger.isChecked = auto
@@ -328,8 +317,9 @@ class MainActivity : Activity() {
         tvWidth.text = "Width: ${sbWidth.progress} dp"
         tvHeight.text = "Height: ${sbHeight.progress} dp"
         tvOpacity.text = "Opacity: ${sbOpacity.progress}%"
-        // Opaque mode is supported at 99-100%; the note is retained in the layout for compatibility.
-        tvOpacityNote.visibility = View.GONE
+        tvOpacityNote.visibility =
+            if (Build.VERSION.SDK_INT >= 31 && swTouchThrough.isChecked && sbOpacity.progress > 80)
+                View.VISIBLE else View.GONE
     }
 
     private fun onSizeChanged(widthChanged: Boolean, value: Int) {
