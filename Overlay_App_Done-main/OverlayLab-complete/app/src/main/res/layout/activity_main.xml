@@ -120,7 +120,7 @@
             android:id="@+id/tvOpacityNote"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Android 12+: keep opacity at 80% or lower with Touch-Through on to ensure taps pass through to the app underneath."
+            android:text="At 99-100%, transparent image areas are flattened to an opaque background."
             android:textSize="12sp"
             android:visibility="gone" />
 
@@ -179,11 +179,18 @@
             android:checked="true"
             android:text="Touch-through mode" />
 
+        <Switch
+            android:id="@+id/swLockPosition"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:text="Lock Overlay Position (Prevent Dragging)" />
+
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="Off = drag the image to move it, pinch to resize. Changes are saved."
+            android:text="Auto-triggered overlays always use touch-through and stay fixed. Manual drag/pinch is enabled only when both switches are OFF."
             android:textSize="12sp" />
 
         <!-- Auto-trigger -->
