@@ -1,3 +1,4 @@
+
 package com.example.overlaylab
 
 import android.annotation.SuppressLint
@@ -11,8 +12,6 @@ import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.Icon
 import android.os.Build
@@ -37,69 +36,96 @@ class OverlayService : Service() {
     companion object {
         const val ACTION_START = "com.example.overlaylab.START"
         const val ACTION_STOP = "com.example.overlaylab.STOP"
+
         const val EXTRA_TRIGGER_PKG = "trigger_pkg"
 
         private const val CHANNEL_ID = "overlay_channel"
         private const val NOTIF_ID = 1001
 
-        @Volatile var isRunning = false
-        @Volatile var triggeredBy: String? = null
+        @Volatile
+        var isRunning = false
+
+        @Volatile
+        var triggeredBy: String? = null
     }
 
     private lateinit var windowManager: WindowManager
     private lateinit var prefs: SharedPreferences
-    private val mainHandler = Handler(Looper.getMainLooper())
 
     private var overlayView: ImageView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+
+    // Keep the decoded image alive across opacity, position and touch-mode changes.
     private var cachedBitmap: Bitmap? = null
     private var loadedVersion = -1L
-    private var loadedOpaque: Boolean? = null
+    private var loadedWidthPx = 0
+    private var loadedHeightPx = 0
+
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var applyPosted = false
 
-    private var startX = 0
-    private var startY = 0
-    private var touchStartX = 0f
-    private var touchStartY = 0f
-    private var dragging = false
+    private val visualPreferenceKeys = setOf(
+        OverlayPrefs.KEY_X,
+        OverlayPrefs.KEY_Y,
+        OverlayPrefs.KEY_WIDTH_DP,
+        OverlayPrefs.KEY_HEIGHT_DP,
+        OverlayPrefs.KEY_OPACITY_PERCENT,
+        OverlayPrefs.KEY_LOCK_ASPECT,
+        OverlayPrefs.KEY_ASPECT,
+        OverlayPrefs.KEY_TOUCH_THROUGH,
+        OverlayPrefs.KEY_IMAGE_VERSION
+    )
 
     private val applyPreferencesRunnable = Runnable {
         applyPosted = false
         if (overlayView != null) applyFromPrefs()
     }
 
-    private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        when (key) {
-            OverlayPrefs.KEY_X,
-            OverlayPrefs.KEY_Y,
-            OverlayPrefs.KEY_WIDTH_DP,
-            OverlayPrefs.KEY_HEIGHT_DP,
-            OverlayPrefs.KEY_OPACITY_PERCENT,
-            OverlayPrefs.KEY_TOUCH_THROUGH,
-            OverlayPrefs.KEY_LOCK_POSITION,
-            OverlayPrefs.KEY_IMAGE_VERSION -> scheduleApplyFromPrefs()
+    // Drag state
+    private var startX = 0
+    private var startY = 0
+    private var touchStartX = 0f
+    private var touchStartY = 0f
+    private var dragging = false
+
+    private val prefsListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key != null && key in visualPreferenceKeys && overlayView != null) {
+                // Coalesce bursts of slider/preference writes into one main-thread update.
+                if (!applyPosted) {
+                    applyPosted = true
+                    mainHandler.post(applyPreferencesRunnable)
+                }
+            }
         }
-    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+
         isRunning = true
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         prefs = OverlayPrefs.of(this)
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
+
         createNotificationChannel()
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+    override fun onStartCommand(
+        intent: Intent?,
+        flags: Int,
+        startId: Int
+    ): Int {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
         }
 
-        // A non-null trigger package marks an automatically-triggered overlay.
+        // A new accessibility trigger can update the package on an already-running service.
         triggeredBy = intent?.getStringExtra(EXTRA_TRIGGER_PKG)
+
+        // Must happen promptly after startForegroundService().
         enterForeground()
 
         if (!Settings.canDrawOverlays(this)) {
@@ -114,9 +140,12 @@ class OverlayService : Service() {
     override fun onDestroy() {
         isRunning = false
         triggeredBy = null
+
         mainHandler.removeCallbacks(applyPreferencesRunnable)
         applyPosted = false
+
         prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+
         overlayView?.let { view ->
             try {
                 windowManager.removeView(view)
@@ -124,224 +153,369 @@ class OverlayService : Service() {
             }
             view.setImageDrawable(null)
         }
+
         overlayView = null
         layoutParams = null
-        cachedBitmap?.let { if (!it.isRecycled) it.recycle() }
+
+        cachedBitmap?.let { bitmap ->
+            if (!bitmap.isRecycled) bitmap.recycle()
+        }
+
         cachedBitmap = null
+        loadedVersion = -1L
+        loadedWidthPx = 0
+        loadedHeightPx = 0
+
         super.onDestroy()
     }
 
-    private fun scheduleApplyFromPrefs() {
-        if (applyPosted) return
-        applyPosted = true
-        mainHandler.post(applyPreferencesRunnable)
-    }
+    // -------------------------------------------------------------------------
+    // Overlay window
+    // -------------------------------------------------------------------------
 
     private fun windowFlags(touchThrough: Boolean): Int {
-        var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-        if (touchThrough) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        var flags =
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+
+        if (touchThrough) {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+
         return flags
     }
 
-    private fun dp(value: Int): Int = TypedValue.applyDimension(
-        TypedValue.COMPLEX_UNIT_DIP,
-        value.toFloat(),
-        resources.displayMetrics
-    ).toInt()
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
 
+    /**
+     * Reads current settings and updates the existing overlay window in place.
+     * Touch-through changes only update LayoutParams flags; the window is not removed
+     * and re-added, avoiding SurfaceFlinger/window recreation flicker.
+     */
     private fun applyFromPrefs() {
         if (!File(filesDir, OverlayPrefs.IMAGE_FILE).exists()) {
             stopSelf()
             return
         }
 
-        val autoTriggered = triggeredBy != null
-        val storedTouchThrough = prefs.getBoolean(OverlayPrefs.KEY_TOUCH_THROUGH, true)
-        val touchThrough = autoTriggered || storedTouchThrough
-        val lockPosition = autoTriggered || prefs.getBoolean(
-            OverlayPrefs.KEY_LOCK_POSITION,
-            OverlayPrefs.DEFAULT_LOCK_POSITION
-        )
-        val allowDragging = !autoTriggered && !touchThrough && !lockPosition
+        val touchThrough =
+            prefs.getBoolean(OverlayPrefs.KEY_TOUCH_THROUGH, true)
 
         val widthPx = dp(
-            prefs.getInt(OverlayPrefs.KEY_WIDTH_DP, OverlayPrefs.DEFAULT_WIDTH_DP)
-                .coerceIn(OverlayPrefs.MIN_DP, OverlayPrefs.MAX_DP)
-        )
+            prefs.getInt(
+                OverlayPrefs.KEY_WIDTH_DP,
+                OverlayPrefs.DEFAULT_WIDTH_DP
+            ).coerceIn(OverlayPrefs.MIN_DP, OverlayPrefs.MAX_DP)
+        ).coerceAtLeast(1)
+
         val heightPx = dp(
-            prefs.getInt(OverlayPrefs.KEY_HEIGHT_DP, OverlayPrefs.DEFAULT_HEIGHT_DP)
-                .coerceIn(OverlayPrefs.MIN_DP, OverlayPrefs.MAX_DP)
-        )
+            prefs.getInt(
+                OverlayPrefs.KEY_HEIGHT_DP,
+                OverlayPrefs.DEFAULT_HEIGHT_DP
+            ).coerceIn(OverlayPrefs.MIN_DP, OverlayPrefs.MAX_DP)
+        ).coerceAtLeast(1)
+
         val opacityPercent = prefs.getInt(
             OverlayPrefs.KEY_OPACITY_PERCENT,
             OverlayPrefs.DEFAULT_OPACITY_PERCENT
         ).coerceIn(10, 100)
-        val opacity = opacityPercent / 100f
-        val opaqueMode = opacityPercent >= 99
-        val version = prefs.getLong(OverlayPrefs.KEY_IMAGE_VERSION, 0L)
 
-        val existing = overlayView
-        val view = existing ?: ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_XY
+        val opacity = opacityPercent / 100f
+        val fullyOpaque = opacityPercent >= 99
+        val imageVersion = prefs.getLong(OverlayPrefs.KEY_IMAGE_VERSION, 0L)
+
+        val params = layoutParams ?: WindowManager.LayoutParams(
+            widthPx,
+            heightPx,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            windowFlags(touchThrough),
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+        }.also {
+            layoutParams = it
         }
 
+        params.width = widthPx
+        params.height = heightPx
+        params.x = prefs.getInt(OverlayPrefs.KEY_X, OverlayPrefs.DEFAULT_X)
+        params.y = prefs.getInt(OverlayPrefs.KEY_Y, OverlayPrefs.DEFAULT_Y)
+        params.flags = windowFlags(touchThrough)
+
+        // At 100%, explicitly use alpha=1.0 rather than relying on a rounded slider value.
+        params.alpha = if (fullyOpaque) 1.0f else opacity
+
         try {
-            if (!loadBitmapInto(view, version, opaqueMode)) {
-                stopSelf()
-                return
-            }
-
-            val desiredFormat = if (opaqueMode && cachedBitmap?.hasAlpha() == false) {
-                PixelFormat.OPAQUE
-            } else {
-                PixelFormat.TRANSLUCENT
-            }
-
-            val lp = layoutParams ?: WindowManager.LayoutParams(
-                widthPx,
-                heightPx,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                windowFlags(touchThrough),
-                desiredFormat
-            ).apply {
-                gravity = Gravity.TOP or Gravity.START
-            }.also { layoutParams = it }
-
-            val oldFormat = lp.format
-            lp.width = widthPx
-            lp.height = heightPx
-            lp.x = prefs.getInt(OverlayPrefs.KEY_X, OverlayPrefs.DEFAULT_X)
-            lp.y = prefs.getInt(OverlayPrefs.KEY_Y, OverlayPrefs.DEFAULT_Y)
-            lp.flags = windowFlags(touchThrough)
-            lp.format = desiredFormat
-            lp.alpha = if (opaqueMode) 1.0f else opacity
-            view.alpha = 1.0f
-            view.setOnTouchListener(if (allowDragging) touchListener else null)
+            val existing = overlayView
 
             if (existing == null) {
-                windowManager.addView(view, lp)
+                val view = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.FIT_XY
+                    alpha = 1.0f
+                }
+
+                if (!loadBitmapInto(view, imageVersion, widthPx, heightPx)) {
+                    stopSelf()
+                    return
+                }
+
+                view.alpha = 1.0f
+                view.setOnTouchListener(
+                    if (touchThrough) null else touchListener
+                )
+
+                params.format = windowPixelFormat(fullyOpaque)
+                windowManager.addView(view, params)
                 overlayView = view
-            } else if (oldFormat != desiredFormat) {
-                // Recreate only when the pixel format changes so SurfaceFlinger gets a new layer.
-                windowManager.removeView(existing)
-                windowManager.addView(existing, lp)
             } else {
-                windowManager.updateViewLayout(existing, lp)
+                if (!loadBitmapInto(existing, imageVersion, widthPx, heightPx)) {
+                    stopSelf()
+                    return
+                }
+
+                // Keep the child view fully opaque. Overall opacity belongs to the window.
+                existing.alpha = 1.0f
+                existing.setOnTouchListener(
+                    if (touchThrough) null else touchListener
+                )
+
+                params.format = windowPixelFormat(fullyOpaque)
+
+                // Updating flags directly avoids removeView()/addView() and its reload delay.
+                windowManager.updateViewLayout(existing, params)
             }
         } catch (_: Exception) {
             stopSelf()
         }
     }
 
-    /** Loads and caches one bitmap per image version and alpha mode. */
-    private fun loadBitmapInto(view: ImageView, version: Long, opaqueMode: Boolean): Boolean {
+    /**
+     * Opaque PixelFormat is safe only when the image itself has no alpha channel
+     * and the requested window opacity is fully opaque.
+     */
+    private fun windowPixelFormat(fullyOpaque: Boolean): Int {
+        val bitmapIsOpaque = cachedBitmap?.let { !it.hasAlpha() } == true
+        return if (fullyOpaque && bitmapIsOpaque) {
+            PixelFormat.OPAQUE
+        } else {
+            PixelFormat.TRANSLUCENT
+        }
+    }
+
+    /**
+     * Reuses the in-memory bitmap unless the source version or target dimensions changed.
+     * Large images are bounds-decoded first, then downsampled near the displayed dimensions.
+     */
+    private fun loadBitmapInto(
+        view: ImageView,
+        version: Long,
+        requestedWidthPx: Int,
+        requestedHeightPx: Int
+    ): Boolean {
         val current = cachedBitmap
-        if (current != null && !current.isRecycled &&
-            loadedVersion == version && loadedOpaque == opaqueMode
+
+        if (current != null &&
+            !current.isRecycled &&
+            loadedVersion == version &&
+            loadedWidthPx == requestedWidthPx &&
+            loadedHeightPx == requestedHeightPx
         ) {
             if (view.drawable == null) view.setImageBitmap(current)
             return true
         }
 
-        val decoded = BitmapFactory.decodeFile(File(filesDir, OverlayPrefs.IMAGE_FILE).path)
-            ?: return false
-        val replacement = if (opaqueMode) {
-            // RGB_565 has no alpha channel. Flatten transparent source pixels to black.
-            val opaque = Bitmap.createBitmap(decoded.width, decoded.height, Bitmap.Config.RGB_565)
-            Canvas(opaque).apply {
-                drawColor(Color.BLACK)
-                drawBitmap(decoded, 0f, 0f, null)
-            }
-            if (decoded !== opaque && !decoded.isRecycled) decoded.recycle()
-            opaque
-        } else {
-            decoded
+        val imageFile = File(filesDir, OverlayPrefs.IMAGE_FILE)
+        if (!imageFile.exists()) return false
+
+        val boundsOptions = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
         }
 
-        view.setImageBitmap(replacement)
-        if (current != null && current !== replacement && !current.isRecycled) current.recycle()
-        cachedBitmap = replacement
+        BitmapFactory.decodeFile(imageFile.absolutePath, boundsOptions)
+
+        if (boundsOptions.outWidth <= 0 || boundsOptions.outHeight <= 0) {
+            return false
+        }
+
+        val sampleSize = calculateInSampleSize(
+            sourceWidth = boundsOptions.outWidth,
+            sourceHeight = boundsOptions.outHeight,
+            requestedWidth = requestedWidthPx.coerceAtLeast(1),
+            requestedHeight = requestedHeightPx.coerceAtLeast(1)
+        )
+
+        val decodeOptions = BitmapFactory.Options().apply {
+            inJustDecodeBounds = false
+            inSampleSize = sampleSize
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inDither = true
+        }
+
+        val decoded = BitmapFactory.decodeFile(
+            imageFile.absolutePath,
+            decodeOptions
+        ) ?: return false
+
+        // Attach the replacement before releasing the old cached allocation.
+        view.setImageBitmap(decoded)
+
+        if (current != null &&
+            current !== decoded &&
+            !current.isRecycled
+        ) {
+            current.recycle()
+        }
+
+        cachedBitmap = decoded
         loadedVersion = version
-        loadedOpaque = opaqueMode
+        loadedWidthPx = requestedWidthPx
+        loadedHeightPx = requestedHeightPx
+
         return true
     }
 
-    // ---------- Drag + pinch: only enabled in manual preview when both switches allow it ----------
+    private fun calculateInSampleSize(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        requestedWidth: Int,
+        requestedHeight: Int
+    ): Int {
+        var sampleSize = 1
+        val halfWidth = sourceWidth / 2
+        val halfHeight = sourceHeight / 2
+
+        while (
+            halfWidth / sampleSize >= requestedWidth &&
+            halfHeight / sampleSize >= requestedHeight
+        ) {
+            sampleSize *= 2
+        }
+
+        return sampleSize.coerceAtLeast(1)
+    }
+
+    // -------------------------------------------------------------------------
+    // Drag and pinch (active only when touch-through mode is OFF)
+    // -------------------------------------------------------------------------
 
     private val scaleDetector by lazy {
-        ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScale(detector: ScaleGestureDetector): Boolean {
-                val lp = layoutParams ?: return false
-                val view = overlayView ?: return false
-                val minPx = dp(OverlayPrefs.MIN_DP).toFloat()
-                val maxPx = dp(OverlayPrefs.MAX_DP).toFloat()
-                val lo = max(minPx / lp.width, minPx / lp.height)
-                val hi = min(maxPx / lp.width, maxPx / lp.height)
-                if (lo > hi) return false
-                val factor = detector.scaleFactor.coerceIn(lo, hi)
-                lp.width = (lp.width * factor).roundToInt()
-                lp.height = (lp.height * factor).roundToInt()
-                try {
-                    windowManager.updateViewLayout(view, lp)
-                } catch (_: Exception) {
+        ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val params = layoutParams ?: return false
+                    val view = overlayView ?: return false
+
+                    val minPx = dp(OverlayPrefs.MIN_DP).toFloat()
+                    val maxPx = dp(OverlayPrefs.MAX_DP).toFloat()
+
+                    val lowerFactor = max(
+                        minPx / params.width,
+                        minPx / params.height
+                    )
+
+                    val upperFactor = min(
+                        maxPx / params.width,
+                        maxPx / params.height
+                    )
+
+                    if (lowerFactor > upperFactor) return false
+
+                    val factor = detector.scaleFactor.coerceIn(
+                        lowerFactor,
+                        upperFactor
+                    )
+
+                    params.width = (params.width * factor).roundToInt()
+                    params.height = (params.height * factor).roundToInt()
+
+                    try {
+                        windowManager.updateViewLayout(view, params)
+                    } catch (_: Exception) {
+                    }
+
+                    return true
                 }
-                return true
             }
-        })
+        )
     }
 
     @SuppressLint("ClickableViewAccessibility")
     private val touchListener = View.OnTouchListener { view, event ->
         scaleDetector.onTouchEvent(event)
-        val lp = layoutParams ?: return@OnTouchListener false
+
+        val params = layoutParams ?: return@OnTouchListener false
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                startX = lp.x
-                startY = lp.y
+                startX = params.x
+                startY = params.y
                 touchStartX = event.rawX
                 touchStartY = event.rawY
                 dragging = true
             }
-            MotionEvent.ACTION_POINTER_DOWN -> dragging = false
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                dragging = false
+            }
+
             MotionEvent.ACTION_MOVE -> {
-                if (dragging && event.pointerCount == 1 && !scaleDetector.isInProgress) {
-                    lp.x = startX + (event.rawX - touchStartX).toInt()
-                    lp.y = startY + (event.rawY - touchStartY).toInt()
+                if (dragging &&
+                    event.pointerCount == 1 &&
+                    !scaleDetector.isInProgress
+                ) {
+                    params.x = startX + (event.rawX - touchStartX).toInt()
+                    params.y = startY + (event.rawY - touchStartY).toInt()
+
                     try {
-                        windowManager.updateViewLayout(view, lp)
+                        windowManager.updateViewLayout(view, params)
                     } catch (_: Exception) {
                     }
                 }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
                 dragging = false
                 saveGeometry()
                 view.performClick()
             }
         }
+
         true
     }
 
+    /** Persists position and size so the settings UI and next start use the same geometry. */
     private fun saveGeometry() {
-        val lp = layoutParams ?: return
+        val params = layoutParams ?: return
         val density = resources.displayMetrics.density
+
         prefs.edit()
-            .putInt(OverlayPrefs.KEY_X, lp.x)
-            .putInt(OverlayPrefs.KEY_Y, lp.y)
+            .putInt(OverlayPrefs.KEY_X, params.x)
+            .putInt(OverlayPrefs.KEY_Y, params.y)
             .putInt(
                 OverlayPrefs.KEY_WIDTH_DP,
-                (lp.width / density).roundToInt().coerceIn(OverlayPrefs.MIN_DP, OverlayPrefs.MAX_DP)
+                (params.width / density)
+                    .roundToInt()
+                    .coerceIn(OverlayPrefs.MIN_DP, OverlayPrefs.MAX_DP)
             )
             .putInt(
                 OverlayPrefs.KEY_HEIGHT_DP,
-                (lp.height / density).roundToInt().coerceIn(OverlayPrefs.MIN_DP, OverlayPrefs.MAX_DP)
+                (params.height / density)
+                    .roundToInt()
+                    .coerceIn(OverlayPrefs.MIN_DP, OverlayPrefs.MAX_DP)
             )
             .apply()
     }
 
-    // ---------- Notification ----------
+    // -------------------------------------------------------------------------
+    // Foreground notification
+    // -------------------------------------------------------------------------
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
@@ -349,13 +523,20 @@ class OverlayService : Service() {
             "Overlay service",
             NotificationManager.IMPORTANCE_LOW
         )
-        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(channel)
     }
 
     private fun enterForeground() {
         val notification = buildNotification()
+
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            startForeground(
+                NOTIF_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
         } else {
             startForeground(NOTIF_ID, notification)
         }
@@ -368,14 +549,19 @@ class OverlayService : Service() {
             Intent(this, OverlayService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+
         val openIntent = PendingIntent.getActivity(
             this,
             1,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+
         val stopAction = Notification.Action.Builder(
-            Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel),
+            Icon.createWithResource(
+                this,
+                android.R.drawable.ic_menu_close_clear_cancel
+            ),
             "Stop Overlay",
             stopIntent
         ).build()
